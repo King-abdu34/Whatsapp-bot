@@ -15,12 +15,15 @@ const PORT = Number(process.env.PORT) || 3000;
 const BOT_NAME = process.env.BOT_NAME || "KingBot";
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
-const AUTO_REPLY = (process.env.AUTO_REPLY || "commands").toLowerCase();
 const OWNER_NUMBER = (process.env.OWNER_NUMBER || "").replace(/\D/g, "");
 const AUTH_DIR = path.join(__dirname, "auth_info");
+const DATA_FILE = path.join(__dirname, "data.json");
 
 const logger = pino({ level: "silent" });
 const botSentIds = new Set();
+const awayCooldowns = new Map();
+const startedAt = Date.now();
+const AWAY_COOLDOWN_MS = 30 * 60 * 1000;
 
 let sock = null;
 let connectionStatus = "initializing";
@@ -29,10 +32,62 @@ let linkedNumber = "";
 let lastError = "";
 let isConnecting = false;
 
+function loadData() {
+  try {
+    if (fs.existsSync(DATA_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
+      return {
+        notes: Array.isArray(parsed.notes) ? parsed.notes : [],
+        commands: parsed.commands && typeof parsed.commands === "object" ? parsed.commands : {},
+        away: {
+          enabled: Boolean(parsed.away?.enabled),
+          message:
+            parsed.away?.message ||
+            "I'm currently away from WhatsApp. I'll reply as soon as I'm back.",
+        },
+      };
+    }
+  } catch (err) {
+    console.error("Failed to load data.json:", err.message);
+  }
+  return {
+    notes: [],
+    commands: {},
+    away: {
+      enabled: false,
+      message: "I'm currently away from WhatsApp. I'll reply as soon as I'm back.",
+    },
+  };
+}
+
+let store = loadData();
+
+function saveData() {
+  try {
+    fs.writeFileSync(DATA_FILE, JSON.stringify(store, null, 2));
+  } catch (err) {
+    console.error("Failed to save data.json:", err.message);
+  }
+}
+
 function formatCode(code) {
   const clean = String(code || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
   if (clean.length === 8) return `${clean.slice(0, 4)}-${clean.slice(4)}`;
   return clean;
+}
+
+function formatUptime(ms) {
+  const totalSec = Math.floor(ms / 1000);
+  const d = Math.floor(totalSec / 86400);
+  const h = Math.floor((totalSec % 86400) / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const parts = [];
+  if (d) parts.push(`${d}d`);
+  if (h) parts.push(`${h}h`);
+  if (m) parts.push(`${m}m`);
+  parts.push(`${s}s`);
+  return parts.join(" ");
 }
 
 function trackSentId(id) {
@@ -42,6 +97,10 @@ function trackSentId(id) {
     const first = botSentIds.values().next().value;
     botSentIds.delete(first);
   }
+}
+
+function normalizeNum(jid) {
+  return String(jid || "").split("@")[0].split(":")[0].replace(/\D/g, "");
 }
 
 async function askGemini(prompt) {
@@ -60,7 +119,7 @@ async function askGemini(prompt) {
         systemInstruction: {
           parts: [
             {
-              text: `You are ${BOT_NAME}, a friendly, sharp personal WhatsApp AI assistant. Keep replies clear, helpful, and concise for WhatsApp.`,
+              text: `You are ${BOT_NAME}, a private personal WhatsApp assistant for your owner only. Keep replies clear, helpful, and concise for WhatsApp.`,
             },
           ],
         },
@@ -92,13 +151,29 @@ function getMessageText(msg) {
 
 function getHelpText() {
   return (
-    `*${BOT_NAME} Commands*\n` +
+    `*${BOT_NAME} — Private Commands (Owner Only)*\n\n` +
+    `*System*\n` +
     `• *!ping* — check if bot is online\n` +
-    `• *!ai <question>* — ask Gemini anything\n` +
+    `• *!uptime* — see how long bot has been running\n\n` +
+    `*Private Notes*\n` +
+    `• *!note <text>* — save a note\n` +
+    `• *!notes* — view saved notes\n` +
+    `• *!delnote <number>* — delete one note\n` +
+    `• *!clearnotes* — delete all notes\n\n` +
+    `*Custom Commands*\n` +
+    `• *!cmd !trigger = reply text* — create a command\n` +
+    `• *!cmds* — list your custom commands\n` +
+    `• *!delcmd !trigger* — delete a custom command\n\n` +
+    `*Automation*\n` +
+    `• *!away on <message>* — auto-reply to 1:1 DMs\n` +
+    `• *!away off* — turn off away mode\n` +
+    `• *!away* — check away status\n\n` +
+    `*AI & Study*\n` +
+    `• *!ai <question>* — ask Gemini\n` +
     `• *!study <topic>* — exam-ready explanation\n` +
     `• *!quiz <topic>* — 3 practice questions + answers\n` +
-    `• *!summarize <notes>* — short bullet summary\n\n` +
-    `_Tip: In your own "Message Yourself" chat, just type normally without !ai._`
+    `• *!summarize <notes>* — bullet summary\n\n` +
+    `_Only your "Message Yourself" chat can run commands._`
   );
 }
 
@@ -108,7 +183,7 @@ function buildPromptFromCommand(text) {
     return text.slice(4).trim();
   }
   if (lower.startsWith("!study ") || lower.startsWith("/study ")) {
-    return `Explain this university topic clearly for exam revision with simple bullet points: ${text.slice(7).trim()}`;
+    return `Explain this topic clearly for exam revision with simple bullet points: ${text.slice(7).trim()}`;
   }
   if (lower.startsWith("!quiz ") || lower.startsWith("/quiz ")) {
     return `Give 3 short exam-ready practice questions with brief model answers right below each one for: ${text.slice(6).trim()}`;
@@ -127,6 +202,131 @@ async function sendText(jid, text, quoted) {
     quoted ? { quoted } : undefined
   );
   trackSentId(sent?.key?.id);
+}
+
+async function handleOwnerMessage(jid, text, msg) {
+  const lower = text.toLowerCase();
+  const cmdKey = lower.split(/\s+/)[0];
+
+  if (cmdKey === "!help" || cmdKey === "/help") {
+    return sendText(jid, getHelpText(), msg);
+  }
+  if (cmdKey === "!ping" || cmdKey === "/ping") {
+    return sendText(jid, `*${BOT_NAME}* is online.\nUptime: ${formatUptime(Date.now() - startedAt)}`, msg);
+  }
+  if (cmdKey === "!uptime" || cmdKey === "/uptime") {
+    return sendText(jid, `Uptime: *${formatUptime(Date.now() - startedAt)}*`, msg);
+  }
+
+  // Notes
+  if (lower.startsWith("!note ")) {
+    const noteText = text.slice(6).trim();
+    if (!noteText) return sendText(jid, "Usage: *!note Buy notebooks*", msg);
+    store.notes.push(noteText);
+    saveData();
+    return sendText(jid, `Saved note #${store.notes.length}.`, msg);
+  }
+  if (cmdKey === "!notes") {
+    if (!store.notes.length) return sendText(jid, "No saved notes yet.", msg);
+    const list = store.notes.map((n, i) => `${i + 1}. ${n}`).join("\n");
+    return sendText(jid, `*Your Notes*\n${list}`, msg);
+  }
+  if (lower.startsWith("!delnote ")) {
+    const idx = Number(text.slice(9).trim()) - 1;
+    if (!Number.isInteger(idx) || idx < 0 || idx >= store.notes.length) {
+      return sendText(jid, "Invalid note number. Check *!notes* first.", msg);
+    }
+    const [removed] = store.notes.splice(idx, 1);
+    saveData();
+    return sendText(jid, `Deleted note: "${removed}"`, msg);
+  }
+  if (cmdKey === "!clearnotes") {
+    store.notes = [];
+    saveData();
+    return sendText(jid, "All notes cleared.", msg);
+  }
+
+  // Custom Commands
+  if (lower.startsWith("!cmd ")) {
+    const body = text.slice(5).trim();
+    const eqIndex = body.indexOf("=");
+    if (eqIndex === -1) {
+      return sendText(jid, "Usage: *!cmd !trigger = your reply*", msg);
+    }
+    const trigger = body.slice(0, eqIndex).trim().toLowerCase();
+    const reply = body.slice(eqIndex + 1).trim();
+    if (!trigger || !reply) {
+      return sendText(jid, "Both a trigger and a reply are required.", msg);
+    }
+    store.commands[trigger] = reply;
+    saveData();
+    return sendText(jid, `Custom command saved: *${trigger}*`, msg);
+  }
+  if (cmdKey === "!cmds") {
+    const keys = Object.keys(store.commands);
+    if (!keys.length) return sendText(jid, "No custom commands saved yet.", msg);
+    return sendText(jid, `*Custom Commands*\n${keys.map((k) => `• ${k}`).join("\n")}`, msg);
+  }
+  if (lower.startsWith("!delcmd ")) {
+    const trigger = text.slice(8).trim().toLowerCase();
+    if (!store.commands[trigger]) {
+      return sendText(jid, `No custom command found for *${trigger}*.`, msg);
+    }
+    delete store.commands[trigger];
+    saveData();
+    return sendText(jid, `Deleted custom command *${trigger}*.`, msg);
+  }
+
+  // Away Mode
+  if (cmdKey === "!away") {
+    const arg = text.slice(5).trim();
+    const argLower = arg.toLowerCase();
+    if (!arg) {
+      return sendText(
+        jid,
+        `Away mode: *${store.away.enabled ? "ON" : "OFF"}*\nMessage: ${store.away.message}`,
+        msg
+      );
+    }
+    if (argLower === "off") {
+      store.away.enabled = false;
+      saveData();
+      return sendText(jid, "Away mode turned *OFF*.", msg);
+    }
+    if (argLower === "on") {
+      store.away.enabled = true;
+      saveData();
+      return sendText(jid, `Away mode turned *ON*.\nMessage: ${store.away.message}`, msg);
+    }
+    if (argLower.startsWith("on ")) {
+      store.away.enabled = true;
+      store.away.message = arg.slice(3).trim();
+      saveData();
+      return sendText(jid, `Away mode turned *ON*.\nMessage: ${store.away.message}`, msg);
+    }
+    return sendText(jid, "Usage: *!away on <message>* or *!away off*", msg);
+  }
+
+  // Check user-defined custom commands
+  if (store.commands[lower]) {
+    return sendText(jid, store.commands[lower], msg);
+  }
+  if (store.commands[cmdKey]) {
+    return sendText(jid, store.commands[cmdKey], msg);
+  }
+
+  // AI commands
+  const cmdPrompt = buildPromptFromCommand(text);
+  if (cmdPrompt) {
+    const reply = await askGemini(cmdPrompt);
+    return sendText(jid, reply, msg);
+  }
+
+  // Plain text in Message Yourself chat goes to Gemini
+  if (!text.startsWith("*")) {
+    const reply = await askGemini(text);
+    return sendText(jid, reply, msg);
+  }
 }
 
 async function startBot() {
@@ -161,7 +361,7 @@ async function startBot() {
         connectionStatus = "connected";
         lastPairingCode = "";
         lastError = "";
-        linkedNumber = (sock.user?.id || "").split(":")[0].replace(/\D/g, "");
+        linkedNumber = normalizeNum(sock.user?.id);
         console.log(`${BOT_NAME} connected as ${linkedNumber}`);
       } else if (connection === "close") {
         const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
@@ -198,44 +398,34 @@ async function startBot() {
       for (const msg of messages) {
         try {
           if (!msg.message || !msg.key.remoteJid) continue;
-          if (msg.key.remoteJid === "status@broadcast") continue;
+          const jid = msg.key.remoteJid;
+          if (jid === "status@broadcast" || jid.endsWith("@g.us")) continue;
           if (botSentIds.has(msg.key.id)) continue;
 
           const text = getMessageText(msg);
           if (!text) continue;
 
-          const lower = text.toLowerCase();
-          const myNumber = (sock.user?.id || "").split(":")[0].replace(/\D/g, "");
-          const remoteNumber = msg.key.remoteJid.split("@")[0].replace(/\D/g, "");
-          const isGroup = msg.key.remoteJid.endsWith("@g.us");
-          const isSelfChat = !isGroup && Boolean(myNumber) && remoteNumber === myNumber;
+          const myNumber = normalizeNum(sock.user?.id);
+          const myLid = normalizeNum(sock.user?.lid);
+          const remoteNumber = normalizeNum(jid);
 
-          if (lower === "!help" || lower === "/help") {
-            await sendText(msg.key.remoteJid, getHelpText(), msg);
-            continue;
-          }
-          if (lower === "!ping" || lower === "/ping") {
-            await sendText(msg.key.remoteJid, `✅ *${BOT_NAME}* is online.`, msg);
-            continue;
-          }
+          const isSelfChat =
+            (Boolean(myNumber) && remoteNumber === myNumber) ||
+            (Boolean(myLid) && remoteNumber === myLid);
 
-          const cmdPrompt = buildPromptFromCommand(text);
-          if (cmdPrompt) {
-            const reply = await askGemini(cmdPrompt);
-            await sendText(msg.key.remoteJid, reply, msg);
+          // Owner-only: ONLY your Message Yourself chat can run commands
+          if (isSelfChat) {
+            await handleOwnerMessage(jid, text, msg);
             continue;
           }
 
-          // Plain messages without !command:
-          // - Always reply in your own "Message Yourself" chat
-          // - Reply in other 1:1 chats only when AUTO_REPLY=all
-          const shouldReplyPlain =
-            (!isGroup && isSelfChat && !text.startsWith("*")) ||
-            (!isGroup && !msg.key.fromMe && AUTO_REPLY === "all");
-
-          if (shouldReplyPlain) {
-            const reply = await askGemini(text);
-            await sendText(msg.key.remoteJid, reply, msg);
+          // Optional away auto-reply for incoming 1:1 DMs only
+          if (!msg.key.fromMe && store.away.enabled) {
+            const lastSent = awayCooldowns.get(jid) || 0;
+            if (Date.now() - lastSent > AWAY_COOLDOWN_MS) {
+              awayCooldowns.set(jid, Date.now());
+              await sendText(jid, store.away.message, msg);
+            }
           }
         } catch (err) {
           console.error("Message handling error:", err.message || err);
@@ -265,7 +455,8 @@ app.get("/status", (_, res) => {
     status: connectionStatus,
     linkedNumber,
     pairingCode: lastPairingCode,
-    autoReply: AUTO_REPLY,
+    awayMode: store.away.enabled,
+    uptime: formatUptime(Date.now() - startedAt),
     geminiConfigured: Boolean(GEMINI_API_KEY),
     error: lastError,
   });
@@ -345,7 +536,7 @@ app.get("/", (_, res) => {
 <body>
   <div class="card">
     <h1>${BOT_NAME}</h1>
-    <p class="sub">Link your WhatsApp with an 8-character code</p>
+    <p class="sub">Private owner-only WhatsApp bot</p>
     <div id="badge" class="pill">Checking status...</div>
 
     <div id="linkForm">
