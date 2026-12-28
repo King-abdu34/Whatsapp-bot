@@ -2,9 +2,9 @@
   "name": "kingbot-baileys",
   "version": "2.2.0",
   "description": "Personal owner-only WhatsApp automation bot using Baileys.",
-  "main": "index.js",
+  "main": "Index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node Index.js"
   },
   "dependencies": {
     "@hapi/boom": "^10.0.1",
