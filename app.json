@@ -1,0 +1,32 @@
+{
+  "name": "KingBot Baileys",
+  "description": "Personal WhatsApp AI chatbot linked via 8-character pairing code and powered by Gemini AI.",
+  "keywords": ["whatsapp", "baileys", "pairing-code", "gemini", "ai", "nodejs"],
+  "repository": "https://github.com/King-abdu34/WhatsAppBot",
+  "stack": "container",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "env": {
+    "GEMINI_API_KEY": {
+      "description": "Your free Gemini API key from Google AI Studio.",
+      "value": "",
+      "required": true
+    },
+    "BOT_NAME": {
+      "description": "Display name your bot uses.",
+      "value": "KingBot",
+      "required": false
+    },
+    "AUTO_REPLY": {
+      "description": "commands = reply to !commands and your own Message Yourself chat; all = reply to every text.",
+      "value": "commands",
+      "required": false
+    },
+    "OWNER_NUMBER": {
+      "description": "Optional WhatsApp number with country code, digits only (e.g. 254712345678).",
+      "value": "",
+      "required": false
+    }
+  }
+}
